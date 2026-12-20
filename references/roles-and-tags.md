@@ -83,6 +83,10 @@
 | `conditional-json-fields` | `1.0.4` |
 | `authModes`（`auth-modes`） | `1.1.0` |
 | `config[].input`（输入限制） | `1.1.0` |
+| `response-url-template`（响应 URL 模板） | `1.1.1` |
+| `delete-credentials`（删除凭证） | `1.1.1` |
+| 超过 86400 秒的凭证缓存 | `1.1.1` |
+| `nested-path`（对象目录路径） | `1.1.2` |
 
 多登录方式（`authModes`）会把所有方式的字段合并起来判断标签：
 任一方式有 `token` / `account` 角色或有必填 `secret`，就显示「需认证」；

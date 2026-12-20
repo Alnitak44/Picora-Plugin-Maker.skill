@@ -45,6 +45,9 @@ CAPABILITIES = {
     "scoped-delete",
     "conditional-json-fields",
     "auth-modes",
+    "response-url-template",
+    "delete-credentials",
+    "nested-path",
 }
 CONFIG_TYPES = {"text", "secret", "toggle", "select"}
 KNOWN_ROLES = {"endpoint", "token", "account"}
@@ -79,7 +82,7 @@ REQUEST_KEYS = {
     "followRedirects",
     "timeoutSeconds",
 }
-REQUEST_KEYS_V2 = {"maxRedirects", "refreshCredentials"}
+REQUEST_KEYS_V2 = {"maxRedirects", "refreshCredentials", "credentials"}
 BODY_KEYS = {"type", "fileField", "fields", "conditionalFields"}
 RESPONSE_KEYS = {"successStatuses"}
 RESPONSE_KEYS_V2 = {"success", "errorMessage", "errorCode", "exports"}
@@ -169,27 +172,86 @@ def version_tuple(value):
     return tuple(int(part) for part in match.groups()) if match else (0, 0, 0)
 
 
+def _program_requests(program):
+    items = []
+    if isinstance(program.get("upload"), dict):
+        items.append(program["upload"])
+    if isinstance(program.get("delete"), dict):
+        items.append(program["delete"])
+    for step in program.get("prepare") or []:
+        if isinstance(step, dict):
+            items.append(step)
+    for mode in program.get("authModes") or []:
+        if not isinstance(mode, dict):
+            continue
+        if isinstance(mode.get("upload"), dict):
+            items.append(mode["upload"])
+        if isinstance(mode.get("delete"), dict):
+            items.append(mode["delete"])
+        for step in mode.get("prepare") or []:
+            if isinstance(step, dict):
+                items.append(step)
+    return items
+
+
+def _has_long_cache(program):
+    steps = list(program.get("prepare") or [])
+    for mode in program.get("authModes") or []:
+        if isinstance(mode, dict):
+            steps.extend(mode.get("prepare") or [])
+    for step in steps:
+        cache = step.get("cache") if isinstance(step, dict) else None
+        if isinstance(cache, dict):
+            for key in ("ttlSeconds", "maxTtlSeconds"):
+                value = cache.get(key)
+                if isinstance(value, int) and value > 86400:
+                    return True
+    return False
+
+
 def required_min_version(program):
     minimum = "1.0.0"
+
+    def bump(value):
+        nonlocal minimum
+        if version_tuple(minimum) < version_tuple(value):
+            minimum = value
+
     if program.get("schemaVersion") == 2 or program.get("delete"):
-        minimum = "1.0.1"
-    if any(isinstance(f, dict) and f.get("role") for f in program.get("config", []) or []):
-        if version_tuple(minimum) < version_tuple("1.0.8"):
-            minimum = "1.0.8"
-    requires = program.get("requires") or []
-    if "conditional-json-fields" in requires and version_tuple(minimum) < version_tuple("1.0.4"):
-        minimum = "1.0.4"
-    if program.get("authModes") and version_tuple(minimum) < version_tuple("1.1.0"):
-        minimum = "1.1.0"
+        bump("1.0.1")
     all_fields = list(program.get("config") or [])
     for mode in program.get("authModes") or []:
         if isinstance(mode, dict):
             all_fields.extend(mode.get("config") or [])
-    if any(
-        isinstance(f, dict) and isinstance(f.get("input"), dict)
-        for f in all_fields
-    ) and version_tuple(minimum) < version_tuple("1.1.0"):
-        minimum = "1.1.0"
+    if any(isinstance(f, dict) and f.get("role") for f in all_fields):
+        bump("1.0.8")
+    requires = program.get("requires") or []
+    if "conditional-json-fields" in requires:
+        bump("1.0.4")
+    if program.get("authModes") or "auth-modes" in requires:
+        bump("1.1.0")
+    if any(isinstance(f, dict) and isinstance(f.get("input"), dict) for f in all_fields):
+        bump("1.1.0")
+    requests = _program_requests(program)
+    if (
+        "response-url-template" in requires
+        or "delete-credentials" in requires
+        or _has_long_cache(program)
+        or any(
+            isinstance(request.get("response"), dict)
+            and (
+                "urlTemplate" in request["response"]
+                or "thumbnailTemplate" in request["response"]
+            )
+            for request in requests
+        )
+        or any(isinstance(request.get("credentials"), dict) for request in requests)
+    ):
+        bump("1.1.1")
+    if "nested-path" in requires or any(
+        "file.objectPath" in iter_expressions(request) for request in requests
+    ):
+        bump("1.1.2")
     return minimum
 
 
@@ -286,6 +348,10 @@ def check_registration(registration, meta, program, report):
         report.error("assetPrefix 不能包含路径分隔符", where)
     tags = registration.get("tags")
     if tags is not None:
+        all_fields = list(program.get("config") or [])
+        for mode in program.get("authModes") or []:
+            if isinstance(mode, dict):
+                all_fields.extend(mode.get("config") or [])
         if (
             not isinstance(tags, list)
             or any(t not in {"token", "account", "custom-url"} for t in tags)
@@ -294,7 +360,7 @@ def check_registration(registration, meta, program, report):
             report.error(
                 "tags 只能取 token / account / custom-url，且不能重复", where,
             )
-        elif any(isinstance(f, dict) and f.get("role") for f in program.get("config", []) or []):
+        elif any(isinstance(f, dict) and f.get("role") for f in all_fields):
             report.warn("插件已写 role，登记文件的 tags 会被忽略，应删除", where)
     if "example" in registration and not isinstance(registration["example"], bool):
         report.error("example 必须是布尔值", where)
@@ -394,6 +460,26 @@ def iter_expressions(value):
             yield from iter_expressions(item)
 
 
+SENSITIVE_HEADER_RE = re.compile(
+    r"(^|[-_])(authorization|cookie|token|api[-_]?key|secret|auth)([-_]|$)",
+    re.I,
+)
+STEP_REF_RE = re.compile(r"\bsteps\.([A-Za-z][A-Za-z0-9_]*)\.([A-Za-z][A-Za-z0-9_]*)\b")
+
+
+def check_sensitive_headers(headers, export_specs, report, where):
+    if not isinstance(headers, dict):
+        return
+    for name, value in headers.items():
+        if not isinstance(value, str) or not SENSITIVE_HEADER_RE.search(str(name).strip()):
+            continue
+        for match in EXPR_RE.finditer(value):
+            for ref in STEP_REF_RE.finditer(match.group(1)):
+                spec = export_specs.get(ref.group(1), {}).get(ref.group(2))
+                if spec is False:
+                    report.error(f"{name} 请求头只能引用 secret 导出", where)
+
+
 def check_expression(expr, ctx, version, root, config_keys, exports, report, where):
     match = FUNC_RE.match(expr)
     if match:
@@ -407,20 +493,59 @@ def check_expression(expr, ctx, version, root, config_keys, exports, report, whe
                 check_expression(arg, ctx, version, root, config_keys, exports, report, where)
         return
     phase = ctx["phase"]
+    if phase == "response":
+        if expr == "value" or expr.startswith("response."):
+            return
+        if expr in {"uuid", "time.millis", "time.unix"}:
+            return
+        if expr.startswith("config."):
+            if expr[7:] not in config_keys:
+                report.error(f"模板引用了未声明的配置字段：{expr}", where)
+            return
+        if expr.startswith("steps."):
+            _check_step_reference(expr, ctx, exports, report, where)
+            return
+        report.error(
+            "响应 URL 模板只能使用 value、response.*、config.*、steps.*，"
+            f"不能使用 {expr}",
+            where,
+        )
+        return
     if phase == "delete":
         if expr in {"upload.url", "upload.deleteKey", "upload.deleteUrl"}:
             return
         if expr in {"uuid", "time.millis", "time.unix"}:
             return
+        if ctx.get("credential_delete"):
+            if expr.startswith("config."):
+                if expr[7:] not in config_keys:
+                    report.error(f"模板引用了未声明的配置字段：{expr}", where)
+                return
+            if expr.startswith("steps."):
+                _check_step_reference(expr, ctx, exports, report, where)
+                return
+            report.error(
+                "声明 credentials 后删除请求只能读取 upload.*、config.* "
+                f"与 credentials.steps 列出的步骤，不能使用 {expr}",
+                where,
+            )
+            return
         if version == 1 and (expr.startswith("config.") or expr.startswith("assets/")):
             pass  # v1 删除允许读配置与包内资源，交给后面的通用校验
         else:
             report.error(
-                "删除请求只能读取 upload.url / upload.deleteKey / upload.deleteUrl，"
+                "删除请求只能读取 upload.url / upload.deleteKey / upload.deleteUrl；"
+                "需要 config.* 或 steps.* 时请在 delete.credentials.steps 里声明，"
                 f"不能使用 {expr}",
                 where,
             )
             return
+    if expr == "file.objectPath":
+        if phase != "upload":
+            report.error("${file.objectPath} 只在上传请求里可用", where)
+        elif not ctx.get("allow_object_path"):
+            report.error("${file.objectPath} 需要声明 nested-path 能力", where)
+        return
     if expr.startswith("assets/"):
         if not (root / expr).is_file():
             report.error(f"资源不存在：{expr}", where)
@@ -442,19 +567,26 @@ def check_expression(expr, ctx, version, root, config_keys, exports, report, whe
         report.error(f"{expr} 只能在删除请求里使用", where)
         return
     if expr.startswith("steps."):
-        parts = expr.split(".")
-        if len(parts) != 3:
-            report.error(f"前置变量写法应为 steps.<id>.<name>：{expr}", where)
-            return
-        step, name = parts[1], parts[2]
-        if step not in exports:
-            report.error(f"模板引用了不存在的前置步骤：{step}", where)
-        elif ctx.get("steps") is not None and step not in ctx["steps"]:
-            report.error(f"前置步骤 {step} 尚未执行，只能引用更早的步骤", where)
-        elif name not in exports[step]:
-            report.error(f"前置步骤 {step} 没有导出 {name}", where)
+        _check_step_reference(expr, ctx, exports, report, where)
         return
     report.error(f"未知模板变量：{expr}", where)
+
+
+def _check_step_reference(expr, ctx, exports, report, where):
+    parts = expr.split(".")
+    if len(parts) != 3:
+        report.error(f"前置变量写法应为 steps.<id>.<name>：{expr}", where)
+        return
+    step, name = parts[1], parts[2]
+    if step not in exports:
+        report.error(f"模板引用了不存在的前置步骤：{step}", where)
+    elif ctx.get("steps") is not None and step not in ctx["steps"]:
+        if ctx.get("credential_delete"):
+            report.error(f"删除请求只能引用 credentials.steps 列出的步骤：{step}", where)
+        else:
+            report.error(f"前置步骤 {step} 尚未执行，只能引用更早的步骤", where)
+    elif name not in exports[step]:
+        report.error(f"前置步骤 {step} 没有导出 {name}", where)
 
 
 def check_templates(value, ctx, version, root, config_keys, exports, report, where):
@@ -595,6 +727,7 @@ def validate_permissions(permissions, version, has_delete, config_fields, report
 
 def validate_body(
     body, ctx, version, root, config_keys, exports, report, where, config_fields=None,
+    capabilities=None,
 ):
     if not isinstance(body, dict):
         report.error("body 必须是对象", where)
@@ -618,17 +751,20 @@ def validate_body(
     if "conditionalFields" in body:
         _validate_conditional_fields(
             body["conditionalFields"], fields, kind, ctx, version, config_keys,
-            config_fields, report, where,
+            config_fields, report, where, capabilities=capabilities,
         )
     check_templates(fields, ctx, version, root, config_keys, exports, report, where)
 
 
 def _validate_conditional_fields(
     items, body_fields, kind, ctx, version, config_keys, config_fields, report, where,
+    capabilities=None,
 ):
     where = f"{where}.conditionalFields"
     if version != 2 or ctx["phase"] != "prepare":
         report.error("conditionalFields 仅用于 http-v2 前置请求", where)
+    if capabilities is not None and "conditional-json-fields" not in capabilities:
+        report.error("使用了 conditionalFields 但 requires 缺少 conditional-json-fields", where)
     if kind != "json":
         report.error("conditionalFields 只能用于 JSON 请求体", where)
     if not isinstance(items, list) or not 1 <= len(items) <= 32:
@@ -683,7 +819,10 @@ def _validate_conditional_fields(
             )
 
 
-def validate_response(response, upload, version, ctx, root, config_keys, exports, report, where):
+def validate_response(
+    response, upload, version, ctx, root, config_keys, exports, report, where,
+    capabilities=None,
+):
     if not isinstance(response, dict):
         report.error("response 必须是对象", where)
         return
@@ -691,7 +830,7 @@ def validate_response(response, upload, version, ctx, root, config_keys, exports
     if upload:
         allowed |= {"url", "thumbnail", "deleteKey"}
         if version == 2:
-            allowed.add("deleteUrl")
+            allowed |= {"deleteUrl", "urlTemplate", "thumbnailTemplate"}
     if version == 2:
         allowed |= RESPONSE_KEYS_V2
     check_keys(response, allowed, where, report)
@@ -711,6 +850,23 @@ def validate_response(response, upload, version, ctx, root, config_keys, exports
         for key in ("thumbnail", "deleteKey", "deleteUrl"):
             if key in response:
                 check_response_path(response[key], where, report)
+    if upload and version == 2:
+        for key in ("urlTemplate", "thumbnailTemplate"):
+            if key in response:
+                value = response[key]
+                if (
+                    not isinstance(value, str)
+                    or not value.strip()
+                    or len(value) > 16384
+                    or re.search(r"[\x00-\x1f\x7f]", value)
+                ):
+                    report.error(f"response.{key} 模板无效", where)
+        if "thumbnailTemplate" in response and "thumbnail" not in response:
+            report.error("response.thumbnailTemplate 需要同时声明 thumbnail 路径", where)
+        if (
+            "urlTemplate" in response or "thumbnailTemplate" in response
+        ) and "response-url-template" not in (capabilities or set()):
+            report.error("response URL 模板需要声明 response-url-template 能力", where)
     if version == 2:
         if "success" in response:
             check_condition(response["success"], where, report)
@@ -752,11 +908,13 @@ def validate_response(response, upload, version, ctx, root, config_keys, exports
 
 def validate_request(
     request, phase, version, root, config_keys, exports, report, where,
-    steps_scope=None, cached=None, config_fields=None,
+    steps_scope=None, cached=None, config_fields=None, capabilities=None,
+    export_specs=None,
 ):
     if not isinstance(request, dict):
         report.error("请求必须是对象", where)
         return
+    capabilities = capabilities or set()
     allowed = set(REQUEST_KEYS)
     if version == 2:
         allowed |= REQUEST_KEYS_V2
@@ -782,6 +940,7 @@ def validate_request(
     for name in headers:
         if not HEADER_RE.match(name or "") or name.lower() in BANNED_HEADERS:
             report.error(f"不能设置请求头 {name!r}", where)
+    check_sensitive_headers(headers, export_specs or {}, report, where)
     query = request.get("query", {})
     if not isinstance(query, dict) or len(query) > 64:
         report.error("query 必须是对象且最多 64 项", where)
@@ -809,10 +968,46 @@ def validate_request(
             or not message
         ):
             report.error(f"errors 项无效：{code}（需要 100–599 的状态码与非空文案）", where)
-    ctx = {
-        "phase": phase,
-        "steps": None if phase == "delete" else (set(exports) if steps_scope is None else steps_scope),
-    }
+    credential_steps = []
+    credentials = request.get("credentials")
+    if credentials is not None:
+        if phase != "delete":
+            report.error("credentials 仅用于删除请求", where)
+        elif version != 2:
+            report.error("credentials 仅支持 http-v2 删除请求", where)
+        elif not isinstance(credentials, dict):
+            report.error("credentials 必须是对象", where)
+        else:
+            check_keys(credentials, {"steps"}, where, report)
+            steps = credentials.get("steps")
+            if (
+                not isinstance(steps, list)
+                or not 1 <= len(steps) <= 4
+                or any(not isinstance(s, str) or not KEY_RE.match(s) for s in steps)
+                or len(set(steps)) != len(steps)
+            ):
+                report.error("credentials.steps 需要 1–4 个唯一的前置步骤 ID", where)
+            else:
+                credential_steps = steps
+                if "delete-credentials" not in capabilities:
+                    report.error("credentials 需要声明 delete-credentials 能力", where)
+                for step in steps:
+                    if step not in exports:
+                        report.error(f"credentials.steps 引用了不存在的前置步骤：{step}", where)
+    if phase == "delete":
+        ctx = {
+            "phase": phase,
+            "steps": set(credential_steps) if credential_steps else None,
+            "credential_delete": bool(credential_steps),
+            "allow_object_path": False,
+        }
+    else:
+        ctx = {
+            "phase": phase,
+            "steps": set(exports) if steps_scope is None else steps_scope,
+            "credential_delete": False,
+            "allow_object_path": phase == "upload" and "nested-path" in capabilities,
+        }
     check_templates(url, ctx, version, root, config_keys, exports, report, where)
     check_templates(query, ctx, version, root, config_keys, exports, report, where)
     check_templates(headers, ctx, version, root, config_keys, exports, report, where)
@@ -823,7 +1018,7 @@ def validate_request(
         else:
             validate_body(
                 body, ctx, version, root, config_keys, exports, report, where,
-                config_fields=config_fields,
+                config_fields=config_fields, capabilities=capabilities,
             )
     elif body is not None:
         if not isinstance(body, dict):
@@ -834,7 +1029,7 @@ def validate_request(
                 report.error(f"{phase} 不能发送文件", where)
             validate_body(
                 body, ctx, version, root, config_keys, exports, report, where,
-                config_fields=config_fields,
+                config_fields=config_fields, capabilities=capabilities,
             )
     if method in {"GET", "HEAD"} and isinstance(body, dict) and body.get("type", "multipart") != "none":
         report.error(f"{method} 不能带请求体；需要空体时写 body.type = none", where)
@@ -844,10 +1039,31 @@ def validate_request(
             report.error("上传必须提供 response", where)
         else:
             validate_response(
-                response, True, version, ctx, root, config_keys, exports, report, where
+                response, True, version, ctx, root, config_keys, exports, report, where,
+                capabilities=capabilities,
             )
+            if isinstance(response, dict):
+                response_templates = {
+                    key: response[key]
+                    for key in ("urlTemplate", "thumbnailTemplate")
+                    if key in response
+                }
+                if response_templates:
+                    check_templates(
+                        response_templates,
+                        {
+                            "phase": "response",
+                            "steps": set(exports),
+                            "credential_delete": False,
+                            "allow_object_path": False,
+                        },
+                        version, root, config_keys, exports, report, where,
+                    )
     elif response is not None:
-        validate_response(response, False, version, ctx, root, config_keys, exports, report, where)
+        validate_response(
+            response, False, version, ctx, root, config_keys, exports, report, where,
+            capabilities=capabilities,
+        )
     if "refreshCredentials" in request:
         if phase != "upload":
             report.error("refreshCredentials 仅用于上传", where)
@@ -889,18 +1105,20 @@ def validate_refresh(spec, exports, cached, report, where):
 
 def validate_prepare(
     steps, version, root, config_keys, report, config_fields=None,
-    prior_exports=None, prior_cached=None, where="prepare",
+    prior_exports=None, prior_cached=None, where="prepare", capabilities=None,
+    prior_export_specs=None,
 ):
     if not isinstance(steps, list):
         report.error("prepare 必须是数组", where)
-        return {}, set()
+        return {}, set(), dict(prior_export_specs or {})
     if version != 2:
         report.error("schemaVersion 1 不支持 prepare", where)
-        return {}, set()
+        return {}, set(), dict(prior_export_specs or {})
     if len(steps) > 4:
         report.error("prepare 最多 4 步", where)
     exports = dict(prior_exports or {})
     cached = set(prior_cached or ())
+    export_specs = dict(prior_export_specs or {})
     seen = set(prior_exports or ())
     for index, step in enumerate(steps):
         where_item = f"{where}[{index}]"
@@ -920,10 +1138,15 @@ def validate_prepare(
             report.error("前置请求必须声明 exports", where_item)
             definitions = {}
         exports[step_id] = set(definitions)
+        export_specs[step_id] = {
+            name: not (isinstance(spec, dict) and spec.get("secret") is False)
+            for name, spec in definitions.items()
+        }
         if "cache" in step:
             validate_cache(step["cache"], report, where_item)
             cached.add(step_id)
     earlier = set(prior_exports or ())
+    earlier_specs = dict(prior_export_specs or {})
     for index, step in enumerate(steps):
         where_item = f"{where}[{index}]"
         if not isinstance(step, dict):
@@ -934,11 +1157,13 @@ def validate_prepare(
         validate_request(
             request, "prepare", version, root, config_keys, exports, report, where_item,
             steps_scope=set(earlier), config_fields=config_fields,
+            capabilities=capabilities, export_specs=earlier_specs,
         )
         step_id = step.get("id")
         if isinstance(step_id, str):
             earlier.add(step_id)
-    return exports, cached
+            earlier_specs[step_id] = export_specs.get(step_id, {})
+    return exports, cached, export_specs
 
 
 def validate_cache(cache, report, where):
@@ -953,14 +1178,14 @@ def validate_cache(cache, report, where):
         report.error("cache 需要 ttlFrom 或 ttlSeconds 二选一", where)
     if has_from and not valid_path(cache["ttlFrom"]):
         report.error("cache.ttlFrom 路径无效", where)
-    if has_seconds and (not isinstance(cache["ttlSeconds"], int) or not 1 <= cache["ttlSeconds"] <= 86400):
-        report.error("cache.ttlSeconds 必须是 1–86400", where)
+    if has_seconds and (not isinstance(cache["ttlSeconds"], int) or not 1 <= cache["ttlSeconds"] <= 2592000):
+        report.error("cache.ttlSeconds 必须是 1–2592000", where)
     early = cache.get("refreshBeforeSeconds", 30)
     maximum = cache.get("maxTtlSeconds", 3600)
     if not isinstance(early, int) or not 0 <= early <= 300:
         report.error("refreshBeforeSeconds 必须是 0–300", where)
-    if not isinstance(maximum, int) or not 1 <= maximum <= 86400:
-        report.error("maxTtlSeconds 必须是 1–86400", where)
+    if not isinstance(maximum, int) or not 1 <= maximum <= 2592000:
+        report.error("maxTtlSeconds 必须是 1–2592000", where)
 
 
 def validate_auth_modes(program, version, report, where, config_keys, config_fields):
@@ -1115,8 +1340,8 @@ def validate_plugin(root, allowed_links=None, submitting=False):
             report.error("icon 必须是 assets/ 下的 png/jpg/jpeg/webp/gif/svg", "plugin.json")
         elif not (root / icon).is_file():
             report.error(f"icon 文件不存在：{icon}", "plugin.json")
-        elif (root / icon).stat().st_size > 1024 * 1024:
-            report.error("icon 不能超过 1 MB", "plugin.json")
+        elif (root / icon).stat().st_size > 128 * 1024:
+            report.error("icon 不能超过 128 KB（插件仓库会提取为在线图标）", "plugin.json")
     mark = meta.get("mark")
     if mark is not None and (not isinstance(mark, str) or not 1 <= len(mark) <= 3):
         report.error("mark 必须是 1–3 个字符", "plugin.json")
@@ -1184,15 +1409,17 @@ def validate_plugin(root, allowed_links=None, submitting=False):
         report.error("requires 包含未知能力", entry)
         requires = []
     requires = requires or []
+    capabilities = set(requires)
     if modes and "auth-modes" not in requires:
         report.error("声明 authModes 必须在 requires 里补上 auth-modes", entry)
     prepare = program.get("prepare")
     if prepare is not None:
-        exports, cached = validate_prepare(
-            prepare, version, root, config_keys, report, config_fields
+        exports, cached, export_specs = validate_prepare(
+            prepare, version, root, config_keys, report, config_fields,
+            capabilities=capabilities,
         )
     else:
-        exports, cached = {}, set()
+        exports, cached, export_specs = {}, set(), {}
     if prepare and "prepare" not in requires:
         report.warn("声明了 prepare 但 requires 缺少 prepare；客户端不校验，建议补齐", entry)
     if prepare and "credential-cache" not in requires and any(
@@ -1206,13 +1433,14 @@ def validate_plugin(root, allowed_links=None, submitting=False):
         mode_keys = config_keys | mode["config_keys"]
         current_fields = {**config_fields, **mode["fields"]}
         if mode["prepare"] is not None:
-            mode_exports, mode_cached = validate_prepare(
+            mode_exports, mode_cached, mode_export_specs = validate_prepare(
                 mode["prepare"], version, root, mode_keys, report,
                 current_fields, prior_exports=exports, prior_cached=cached,
-                where=f"{mode_where}.prepare",
+                where=f"{mode_where}.prepare", capabilities=capabilities,
+                prior_export_specs=export_specs,
             )
         else:
-            mode_exports, mode_cached = {}, set()
+            mode_exports, mode_cached, mode_export_specs = {}, set(), dict(export_specs)
         mode_all = {**exports, **mode_exports}
         mode_cached_all = cached | mode_cached
         mode_upload = mode["upload"]
@@ -1222,7 +1450,8 @@ def validate_plugin(root, allowed_links=None, submitting=False):
             validate_request(
                 mode_upload, "upload", version, root, mode_keys, mode_all, report,
                 f"{mode_where}.upload", cached=mode_cached_all,
-                config_fields=current_fields,
+                config_fields=current_fields, capabilities=capabilities,
+                export_specs=mode_export_specs,
             )
             mode_body = mode_upload.get("body") if isinstance(mode_upload, dict) else None
             if (
@@ -1239,6 +1468,8 @@ def validate_plugin(root, allowed_links=None, submitting=False):
             validate_request(
                 mode_delete, "delete", version, root, mode_keys, mode_all, report,
                 f"{mode_where}.delete", config_fields=current_fields,
+                capabilities=capabilities,
+                export_specs=mode_export_specs,
             )
             if not has_delete_reference(mode_delete):
                 report.error(
@@ -1256,7 +1487,8 @@ def validate_plugin(root, allowed_links=None, submitting=False):
     else:
         validate_request(
             upload, "upload", version, root, config_keys, exports, report, "upload",
-            cached=cached, config_fields=config_fields,
+            cached=cached, config_fields=config_fields, capabilities=capabilities,
+            export_specs=export_specs,
         )
         body = upload.get("body") if isinstance(upload, dict) else None
         if isinstance(body, dict) and "conditionalFields" in body and "conditional-json-fields" not in requires:
@@ -1264,14 +1496,18 @@ def validate_plugin(root, allowed_links=None, submitting=False):
     if root_delete and not modes:
         validate_request(
             program["delete"], "delete", version, root, config_keys, exports, report,
-            "delete", config_fields=config_fields,
+            "delete", config_fields=config_fields, capabilities=capabilities,
+            export_specs=export_specs,
         )
         if version == 2 and not has_delete_reference(program["delete"]):
             report.error(
                 "v2 删除请求必须引用 ${upload.deleteKey} 或 ${upload.deleteUrl}",
                 "delete",
             )
-    for flag in ("response-conditions", "credential-refresh", "safe-redirects", "auth-modes"):
+    for flag in (
+        "response-conditions", "credential-refresh", "safe-redirects", "auth-modes",
+        "response-url-template", "delete-credentials", "nested-path",
+    ):
         if flag in requires and version != 2:
             report.error(f"{flag} 需要 http-v2", entry)
     return report
@@ -1291,7 +1527,7 @@ def has_delete_reference(value):
 
 
 def check_catalog_text(meta, readme_text, network, allowed_links, report, submitting=False):
-    """预演模块仓库 CI 的文案与链接检查，避免提交后才发现失败。
+    """预演插件仓库 CI 的文案与链接检查，避免提交后才发现失败。
 
     只交付 ZIP 自用时把外链问题降级为提醒；确定要投稿（提供了登记文件）才按
     CI 规则报错。
@@ -1308,7 +1544,7 @@ def check_catalog_text(meta, readme_text, network, allowed_links, report, submit
             if word in text:
                 if submitting:
                     report.error(
-                        f"{field} 含违规内容 {word!r}，模块仓库构建会失败", "plugin.json",
+                        f"{field} 含违规内容 {word!r}，插件仓库构建会失败", "plugin.json",
                     )
                 else:
                     report.warn(f"{field} 含违规内容 {word!r}，投稿会被拒", "plugin.json")
@@ -1316,7 +1552,7 @@ def check_catalog_text(meta, readme_text, network, allowed_links, report, submit
     for word in BANNED_WORDS:
         if word in folded:
             if submitting:
-                report.error(f"readme.md 含违规内容 {word!r}，模块仓库构建会失败", "readme.md")
+                report.error(f"readme.md 含违规内容 {word!r}，插件仓库构建会失败", "readme.md")
             else:
                 report.warn(f"readme.md 含违规内容 {word!r}，投稿会被拒", "readme.md")
     hosts = set(TRUSTED_LINK_HOSTS)
@@ -1351,7 +1587,7 @@ def check_catalog_text(meta, readme_text, network, allowed_links, report, submit
                 continue
             if host not in hosts and base_domain(host) not in hosts:
                 fail_or_warn(
-                    f"{field} 里的链接 {link} 指向 {host}，模块仓库只放行 GitHub、"
+                    f"{field} 里的链接 {link} 指向 {host}，插件仓库只放行 GitHub、"
                     "插件请求主机与 allowedLinks 中的域名；投稿时需加 allowedLinks 或删除"
                 )
 
@@ -1475,7 +1711,7 @@ def cmd_validate(args):
                 report.error(
                     f"ZIP 内 plugin.json 的 id 是 {zip_registration_id!r}，"
                     f"与登记文件 id={registration.get('id')!r} 不一致；"
-                    "模块仓库 CI 会直接拒绝，请重新打包并更新 Release 附件",
+                    "插件仓库 CI 会直接拒绝，请重新打包并更新 Release 附件",
                     "zip",
                 )
     report.print(verbose=args.all)
@@ -1848,7 +2084,7 @@ def cmd_publish(args):
         return 1
     catalog = args.catalog or CATALOG_REPO
     if "/" not in catalog:
-        print("无法确定模块仓库，请用 --catalog owner/repo 指定")
+        print("无法确定插件仓库，请用 --catalog owner/repo 指定")
         return 1
 
     steps = ["init", "commit", "create", "push", "release", "register", "fork", "pr"]
@@ -2156,13 +2392,26 @@ def normalize_base_url(value):
 
 
 class Renderer:
-    def __init__(self, config, image, root):
+    def __init__(self, config, image, root, object_path=None):
         self.config = config
         self.image = Path(image) if image else None
         self.root = root
+        self.object_path = object_path
         self.cache = {}
         self.now = time.time()
         self.uuid = str(uuid.uuid4())
+        self.response = None
+        self.response_value = None
+        self.response_values = {}
+
+    def with_response(self, data, value, values=None):
+        other = Renderer(self.config, self.image, self.root, self.object_path)
+        other.now = self.now
+        other.uuid = self.uuid
+        other.response = data
+        other.response_value = value
+        other.response_values = values or {}
+        return other
 
     def clean(self, value):
         if value is None or value in {"None", "undetermined"}:
@@ -2189,6 +2438,8 @@ class Renderer:
                 return str(self.image)
             if name == "name":
                 return self.image.name
+            if name == "objectPath":
+                return self.object_path or self.image.name
             data = self.image.read_bytes()
             if name == "bytes":
                 return data
@@ -2197,6 +2448,20 @@ class Renderer:
             if name == "mime":
                 return mimetypes.guess_type(self.image.name)[0] or "application/octet-stream"
             raise ValueError(f"未知文件变量：{key}")
+        if key == "value":
+            if self.response_value is None:
+                raise ValueError("value 仅用于响应 URL 模板")
+            return self.clean(self.response_value)
+        if key.startswith("response."):
+            if self.response is None:
+                raise ValueError(f"响应模板变量仅在响应解析后可用：{key}")
+            alias = key[9:]
+            if alias in self.response_values:
+                return self.clean(self.response_values[alias])
+            value = read_path(self.response, alias)
+            if value is None:
+                raise ValueError(f"响应模板变量不存在：{key}")
+            return self.clean(value)
         if key.startswith("config."):
             return self.clean(self.config.get(key[7:]))
         if key.startswith("steps."):
@@ -2375,7 +2640,7 @@ def cmd_replay(args):
         if args.send and not args.force:
             print("补齐 config 后重试，或加 --force")
             return 1
-    renderer = Renderer(config, args.image, root)
+    renderer = Renderer(config, args.image, root, args.object_path)
     try:
         url = renderer.render(upload["url"])
         headers = renderer.render(upload.get("headers", {}))
@@ -2475,6 +2740,14 @@ def cmd_replay(args):
     print(f"\n结果：{'成功' if ok else '失败'}")
     if ok:
         image_url = read_path(data, spec.get("url", ""))
+        if isinstance(image_url, str) and spec.get("urlTemplate"):
+            try:
+                image_url = renderer.with_response(
+                    data, image_url, {"url": image_url}
+                ).render(spec["urlTemplate"])
+            except ValueError as error:
+                print(f"响应 URL 模板渲染失败：{error}")
+                image_url = None
         if isinstance(image_url, str):
             image_url = urljoin(url, image_url)
         delete_key = read_path(data, spec["deleteKey"]) if spec.get("deleteKey") else None
@@ -2535,7 +2808,7 @@ def main():
     publish.add_argument("--owner", help="GitHub 用户名；默认取 gh 或 git 配置")
     publish.add_argument("--repo", help="插件仓库 owner/repo，或完整仓库 URL")
     publish.add_argument("--repo-name", help="仓库名，默认 picora-plugin-<name>")
-    publish.add_argument("--catalog", help="模块仓库 owner/repo")
+    publish.add_argument("--catalog", help="插件仓库 owner/repo")
     publish.add_argument("--only", help="只执行部分步骤，逗号分隔")
     publish.add_argument("--body", help="PR 说明")
     publish.add_argument("--execute", action="store_true", help="真正执行")
@@ -2554,6 +2827,7 @@ def main():
     replay.add_argument("-i", "--image", help="测试图片")
     replay.add_argument("--send", action="store_true", help="真正发送请求")
     replay.add_argument("--auth-mode", help="插件有多种鉴权方式时指定回放哪一种")
+    replay.add_argument("--object-path", help="指定 ${file.objectPath} 的值，默认取图片文件名")
     replay.add_argument("--force", action="store_true", help="忽略预检错误")
     replay.add_argument("--json", action="store_true", help="追加输出原始响应 JSON")
     replay.set_defaults(func=cmd_replay)

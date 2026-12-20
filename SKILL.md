@@ -1,16 +1,16 @@
 ---
 name: picora-plugin-dev
-description: 把图床的上传与删除接口适配成 Picora 原生插件（plugin.json + uploader.json），涵盖可行性判定、抓包摸接口、配置字段与属性标签（role）、权限约束、预检回放、打包 ZIP，以及在用户愿意开源时创建插件仓库、发布 Release、Fork 模块仓库并提交 registration.json 的 PR。用于新增或修改 Picora 图床插件；不用于 Picora 客户端的 Flutter 功能开发，也不适用于必须执行站点 JS、验证码或浏览器指纹才能上传的目标。
+description: 把图床的上传与删除接口适配成 Picora 原生插件（plugin.json + uploader.json），涵盖可行性判定、抓包摸接口、配置字段与属性标签（role）、权限约束、预检回放、打包 ZIP，以及在用户愿意开源时创建插件仓库、发布 Release、Fork 插件仓库并提交 registration.json 的 PR。用于新增或修改 Picora 图床插件；不用于 Picora 客户端的 Flutter 功能开发，也不适用于必须执行站点 JS、验证码或浏览器指纹才能上传的目标。
 ---
 
 # Picora 插件开发
 
-自用交付一份可安装的 `.picora-plugin.zip`；开源投稿再加一条模块仓库登记。
+自用交付一份可安装的 `.picora-plugin.zip`；开源投稿再加一条插件仓库登记。
 两件事都不是爬虫脚本。
 
 ## 权威资料
 
-官方文档在 Picora 模块仓库 `picora-plugins` 的 `docs/` 目录：
+官方文档在 Picora 插件仓库 `picora-plugins` 的 `docs/` 目录：
 
 | 文档 | 内容 |
 | --- | --- |
@@ -21,8 +21,8 @@ description: 把图床的上传与删除接口适配成 Picora 原生插件（pl
 | [examples/io.github.example.picora.demo.json](https://github.com/Alnitak44/picora-plugins/blob/main/examples/io.github.example.picora.demo.json) | 登记文件示例 |
 | [scripts/build_catalog.py](https://github.com/Alnitak44/picora-plugins/blob/main/scripts/build_catalog.py) | 目录构建与 CI 校验的实际规则 |
 
-模块仓库：https://github.com/Alnitak44/picora-plugins
-（也可从 Picora 客户端「插件 → 模块仓库」打开）。
+插件仓库：https://github.com/Alnitak44/picora-plugins
+（也可从 Picora 客户端「插件 → 插件仓库」打开）。
 
 空白模板在客户端源码仓库的 `plugins/template`；客户端解析逻辑在
 `lib/app/plugins/` 下的 `plugin_manifest.dart`、`plugin_package.dart`、
@@ -82,6 +82,9 @@ description: 把图床的上传与删除接口适配成 Picora 原生插件（pl
 | 先登录或先取 token | `prepare` + `credential-cache` + `exports` |
 | 需要时间戳、HMAC 或 Basic 鉴权 | `hmacSha256` / `sha256` / `basicAuth` |
 | 同一图床有多种登录方式 | `authModes` + `auth-modes`（v2，最低 1.1.0） |
+| 响应只返回文件名或对象键 | `response.urlTemplate` + `response-url-template`（v2，最低 1.1.1） |
+| 删除接口需要登录态 | `delete.credentials.steps` + `delete-credentials`（v2，最低 1.1.1） |
+| 文件命名需要生成目录 | `${file.objectPath}` + `nested-path`（v2，最低 1.1.2） |
 | 上传后要轮询任务状态 | 做不到，停止并说明 |
 | 依赖 JS 加密、验证码、浏览器指纹 | 不做原生插件，说明原因 |
 | 只有 PicGo / Node 插件 | 不能直接安装，需重写 |
@@ -115,6 +118,13 @@ python scripts/picora_plugin.py new --slug easyimages \
 - 同一图床有多种登录方式（游客 / Token / 账号密码）时用 `authModes` 合并为一个插件：
   根级写公共 `config` 与 `prepare`，每种方式各自写 `config` / `prepare` / `upload` / `delete`。
   字段键在公共与各方式之间不能重名，`requires` 必须含 `auth-modes`。
+- 响应只返回文件名或对象键时用 `response.urlTemplate`（缩略图 `thumbnailTemplate`）：
+  在 `url` 取值后渲染，可用 `${value}` / `${response.url}` / `${response.*}`，并与
+  `${config.*}`、`${steps.*}` 组合；不能读 `file.*`、`upload.*` 或 `assets/`。需 `response-url-template`。
+- 删除接口需要登录态时，在 `delete.credentials.steps` 列出要复用的前置步骤（1–4 个唯一 ID）：
+  声明后删除模板可读 `${config.*}` 与列出的 `${steps.*}`，需 `delete-credentials`。
+- 文件命名会生成带 `/` 的目录时，上传模板用 `${file.objectPath}`；需 `nested-path`，
+  `${file.name}` 仍是不含目录的文件名。
 
 字段级约束见 [references/uploader-schema.md](references/uploader-schema.md)。
 
@@ -135,7 +145,8 @@ python scripts/picora_plugin.py new --slug easyimages \
 - 有 `authModes` 时把所有方式的字段合并起来判断「需认证」与「云删除」。
 - 声明 `delete` → 自动「云删除」；版本号带预发布后缀 → 自动「测试版」。
 - 首次使用 `role` 要把 `minAppVersion` 抬到 `1.0.8`；调整 `role` 不需要重新审核权限。
-- 首次使用 `authModes` 要把 `minAppVersion` 抬到 `1.1.0`。
+- 首次使用 `authModes` 要把 `minAppVersion` 抬到 `1.1.0`；响应 URL 模板与删除凭证
+  要抬到 `1.1.1`，对象目录路径要抬到 `1.1.2`。
 - 字段需要限制输入字符时用 `config[].input`（仅 text/secret）：`allow` 必须是
   单个字符集 `[...]`，`message` ≤ 80 字；不声明能力，但要把 `minAppVersion`
   抬到 `1.1.0`，`register` 会自动推导。细节见 [references/uploader-schema.md](references/uploader-schema.md)。
@@ -159,13 +170,14 @@ python scripts/picora_plugin.py replay <插件目录> -c config.json -i test.jpg
 响应条件与 ZIP 约束。它是预检不是证明；新规则要回客户端源码
 `lib/app/plugins/plugin_manifest.dart` 核对，拿不到源码时以官方文档为准。
 
-带 `--registration` 时额外按模块仓库 CI 的口径检查违规用语与外链（`readme.md`、
+带 `--registration` 时额外按插件仓库 CI 的口径检查违规用语与外链（`readme.md`、
 `homepage` 只能指向 GitHub、插件请求主机或 `allowedLinks`），并把文件名、
 权限一致性、`minAppVersion` 一起核对。不带时这些只作为提醒，方便自用交付。
 
 回放只支持 `upload`，且不执行 `prepare`。含 `prepare` 的插件加 `--send` 也只渲染
 请求，必须在客户端实测；`steps.*` 会原样保留成占位符。
-插件含 `authModes` 时默认回放第一种方式，可用 `--auth-mode <id>` 指定。
+插件含 `authModes` 时默认回放第一种方式，可用 `--auth-mode <id>` 指定；
+`--object-path` 可指定 `${file.objectPath}`，响应成功时按 `urlTemplate` 打印最终链接。
 
 ### 6. 打包
 
@@ -205,7 +217,7 @@ python scripts/picora_plugin.py publish <插件目录> \
 python scripts/picora_plugin.py publish <插件目录> --only release,register,pr --execute
 ```
 
-`--catalog` 默认指向官方模块仓库，只有模块仓库迁移或自建时才需要覆盖。
+`--catalog` 默认指向官方插件仓库，只有插件仓库迁移或自建时才需要覆盖。
 
 脚本会先检测 `git` / `gh` 与登录状态：
 
@@ -227,11 +239,12 @@ python scripts/picora_plugin.py publish <插件目录> --only release,register,p
   （`enddream-zm` 不能写成 `enddreamzm`），发布后不可改。
 - `approvedPermissions` 与 `uploader.json` 的 `permissions` 完全一致（四个布尔值都要写，`network` 顺序无关）。
 - `minAppVersion` 覆盖插件用到的能力：`role` ≥ 1.0.8，`conditional-json-fields` ≥ 1.0.4，
-`authModes` / `config[].input` ≥ 1.1.0；`register` 会自动推导。
+`authModes` / `config[].input` ≥ 1.1.0，`response-url-template` / `delete-credentials` ≥ 1.1.1，
+`nested-path` ≥ 1.1.2；`register` 会自动推导。
 - 教程和主页只能链接 GitHub、插件自身请求主机或登记文件 `allowedLinks` 里的域名。
 - 改网络目标、不安全 HTTP 或云端删除权限时，先改登记文件提 PR，审核通过后再发新 ZIP。
 - 草稿和预发布 Release 不收录；不要用 GitHub 自动生成的源码 ZIP。
-- `index.json` 由模块仓库生成，不要手改。
+- `index.json` 由插件仓库生成，不要手改。
 
 CI 报错对照与退出收录见 [references/publishing.md](references/publishing.md)。
 
@@ -243,16 +256,22 @@ CI 报错对照与退出收录见 [references/publishing.md](references/publishi
 - 上传 `POST/PUT/PATCH`，前置 `GET/HEAD/POST`，删除 `GET/POST/DELETE`；`GET/HEAD` 不能带 body。
 - `timeoutSeconds` 5–300；`successStatuses` 只能 2xx。
 - 请求头不能设置 `Host`、`Content-Length`、`Connection`、`Transfer-Encoding`、`Upgrade`、`Proxy-*`。
-- 删除模板只能读 `${upload.url}`、`${upload.deleteKey}`、`${upload.deleteUrl}`；
-  v2 删除不能再读配置、步骤、文件或资源（v1 旧格式允许读 `config.*`）。
+- 未声明 `delete.credentials.steps` 时，v2 删除模板只能读 `${upload.url}`、`${upload.deleteKey}`、
+  `${upload.deleteUrl}`（v1 旧格式允许读 `config.*`）；声明后还可读 `${config.*}` 与
+  `credentials.steps` 列出的 `${steps.*}`，不能读 `file.*` 或 `assets/`，需 `delete-credentials`。
 - v2 删除必须在请求某处出现 `${upload.deleteKey}` 或 `${upload.deleteUrl}`，
   否则客户端报「删除必须使用单张图片的删除凭证或链接」。
 - `${file.path}` 仅 v1 可用；v2 用 `file.name` / `bytes` / `base64` / `mime`。
+- `${file.objectPath}` 仅 v2 上传模板可用，需 `nested-path`；`${file.name}` 始终不含目录。
+- 响应模板 `urlTemplate` / `thumbnailTemplate` 需 `response-url-template`，只能读
+  `value` / `response.*` / `config.*` / `steps.*`；`thumbnailTemplate` 还要同时声明 `thumbnail`。
+- `response.exports` 的 `secret: false` 只用于公开值，不能填进 `Authorization`、
+  `Cookie`、`X-API-Token` 等认证类请求头。
 - 前置请求不能读图片，只能读配置、包内资源和更早步骤的导出。
 - `authModes` 仅 v2：1–8 项，`id` 匹配 `^[a-z][a-z0-9-]{0,31}$` 且唯一，
   每项必须有 `config` 与 `upload`；字段键在公共与各方式之间不能重名，
   也不能叫 `authMode`（客户端保留）。声明后根级 `upload` / `delete` 不生效。
-- ZIP ≤ 10 MB、≤ 128 条目、解压 ≤ 20 MB、单文件 ≤ 2 MB；`readme.md` ≤ 512 KB；图标 ≤ 1 MB。
+- ZIP ≤ 10 MB、≤ 128 条目、解压 ≤ 20 MB、单文件 ≤ 2 MB；`readme.md` ≤ 512 KB；图标 ≤ 128 KB。
 - `plugin.json` 与入口 JSON 各 ≤ 1 MB；ZIP 里必须有 `assets/` 目录（可以为空），
   否则安装阶段直接失败。
 - `description` ≤ 160 字，`name` ≤ 60，`author` ≤ 80，`version` 为 SemVer。

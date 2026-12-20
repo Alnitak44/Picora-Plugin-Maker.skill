@@ -43,6 +43,9 @@ SigV4 的 `AWS4-HMAC-SHA256` 派生（日期键 → 区域键 → 服务键 → 
 | HMAC-SHA256 签名 | 可以，`hmacSha256` |
 | Basic Auth | 可以，`basicAuth` |
 | 需要读取站点返回的多个变量 | 可以，`exports` |
+| 响应只返回文件名或对象键，需要拼 CDN 域名 | 可以，`response.urlTemplate` |
+| 删除接口需要登录态 | 可以，`delete.credentials.steps` 复用 `prepare` 与凭证缓存 |
+| 文件命名生成目录，需要保留对象路径 | 可以，`nested-path` + `${file.objectPath}` |
 | 上传后轮询异步任务 | 不可以 |
 | 需要执行页面 JS、WASM、验证码 | 不可以 |
 | 需要浏览器指纹或 TLS 指纹 | 不可以 |
@@ -68,6 +71,8 @@ SigV4 的 `AWS4-HMAC-SHA256` 派生（日期键 → 区域键 → 服务键 → 
 - 删除链接在上传响应里且一定存在 → 可用 `deleteUrl`
 
 删除请求同样要写 `success` 条件；很多站点删除成功也返回 HTTP 200。
+删除需要登录态时，在 `delete.credentials.steps` 列出要复用的前置步骤，并声明
+`delete-credentials` 能力。
 
 ## 抓包时顺手确认的字段
 

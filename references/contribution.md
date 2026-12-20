@@ -14,7 +14,7 @@ python scripts/picora_plugin.py publish <插件目录> \
   --repo <owner>/<repo> --execute                # 执行
 ```
 
-`--catalog` 默认是官方模块仓库，只有迁移或自建目录时才覆盖。
+`--catalog` 默认是官方插件仓库，只有迁移或自建目录时才覆盖。
 
 脚本自己检测 `git`、`gh` 与登录态，再决定自动执行还是输出指导步骤。
 下面的内容是它背后的等价手工流程，用于脚本不可用、需要定制或排查时参考。
@@ -33,7 +33,7 @@ python scripts/picora_plugin.py publish <插件目录> \
 | --- | --- | --- | --- |
 | 建插件仓库并推送 | 自动 | 给命令 | 给命令 |
 | 发布 Release 上传 ZIP | `gh release create` | 网页步骤 | 网页步骤 |
-| Fork 模块仓库 | `gh repo fork` | 网页 Fork | 网页 Fork |
+| Fork 插件仓库 | `gh repo fork` | 网页 Fork | 网页 Fork |
 | 生成 registration.json | 自动 | 自动 | 给文件全文 |
 | 提交 PR | `gh pr create` | 网页 Compare | 网页步骤 |
 
@@ -140,7 +140,8 @@ python scripts/picora_plugin.py register <插件目录> --repo <owner>/<repo>
   会导致 CI 报「发布的 ZIP 中 plugin.json 的 id 为 …」。
 - 四个权限布尔值齐全，`network` 与插件一致，顺序无关。
 - `minAppVersion` 取 `role` 1.0.8、`http-v2` 1.0.1、条件 JSON 字段 1.0.4、
-  多登录方式 `authModes` 1.1.0、输入限制 `config[].input` 1.1.0 的最高项。
+  多登录方式 `authModes` 1.1.0、输入限制 `config[].input` 1.1.0、响应 URL 模板与删除凭证
+  1.1.1、对象目录路径 1.1.2 的最高项。
 - 教程需要外链时补 `allowedLinks`，只写主机名。
 
 先本地校验：

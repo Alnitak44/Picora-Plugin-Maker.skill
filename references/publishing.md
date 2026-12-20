@@ -1,6 +1,6 @@
 # 打包、发布与投稿
 
-模块仓库只收录登记信息，源码和 ZIP 由作者维护在自己的公开仓库。
+插件仓库只收录登记信息，源码和 ZIP 由作者维护在自己的公开仓库。
 具体执行命令见 [contribution.md](contribution.md)；本文只说明规则与校验。
 
 ## 打包
@@ -19,11 +19,11 @@ tools/  docs/  releases/  tests/  .git/  .github/  registration.json  *.zip
 ```
 
 约束：≤ 10 MB、≤ 128 条目、解压 ≤ 20 MB、单文件 ≤ 2 MB、
-`readme.md` ≤ 512 KB、图标 ≤ 1 MB。
+`readme.md` ≤ 512 KB、图标 ≤ 128 KB。
 
 ## 发布 Release
 
-1. 插件的源码放在**独立的公开 GitHub 仓库**，不能放在模块仓库里。
+1. 插件的源码放在**独立的公开 GitHub 仓库**，不能放在插件仓库里。
 2. 打正式 Release（不能是草稿或预发布），附件上传 `.picora-plugin.zip`。
 3. 附件名建议 `<name>-<version>.picora-plugin.zip`，例如
    `easyimages-1.1.0.picora-plugin.zip`。注意版本号后是**点号**。
@@ -74,6 +74,8 @@ tools/  docs/  releases/  tests/  .git/  .github/  registration.json  *.zip
 | `config[].role` | `1.0.8` |
 | `authModes`（`auth-modes`） | `1.1.0` |
 | `config[].input`（输入限制） | `1.1.0` |
+| `response-url-template`、`delete-credentials`、30 天凭证缓存 | `1.1.1` |
+| `nested-path`（对象目录路径） | `1.1.2` |
 
 取最高要求。`register` 命令会自动推导。
 
@@ -85,7 +87,7 @@ tools/  docs/  releases/  tests/  .git/  .github/  registration.json  *.zip
 4. 向 `main` 提交 PR，说明插件用途与凭证范围。
 5. 等 CI 校验与维护者审核，合并后目录自动生成。
 
-不需要填写下载地址、大小或 SHA256，也不要把 ZIP 复制进模块仓库。
+不需要填写下载地址、大小或 SHA256，也不要把 ZIP 复制进插件仓库。
 
 ## 更新已收录的插件
 
@@ -93,7 +95,7 @@ tools/  docs/  releases/  tests/  .git/  .github/  registration.json  *.zip
 | --- | --- |
 | 只改文案、图标、请求逻辑 | 递增 `version`，发新 Release，目录自动同步 |
 | 改网络目标、`allowInsecureHttp`、云端删除权限 | 先提 PR 改登记文件并说明，审核通过后再发 ZIP |
-| 开始使用 v2、条件 JSON 字段、`role`、`authModes` | PR 抬高 `minAppVersion`，否则旧客户端安装失败 |
+| 开始使用 v2、条件 JSON 字段、`role`、`authModes`、响应 URL 模板、删除凭证或对象目录路径 | PR 抬高 `minAppVersion`，否则旧客户端安装失败 |
 | 改名、换作者、改简介 | 随新版本发布即可，不用改登记文件 |
 
 目录只读 Release 附件，只改源码仓库不会生效。覆盖安装会保留用户配置，
@@ -125,7 +127,7 @@ tools/  docs/  releases/  tests/  .git/  .github/  registration.json  *.zip
 | `readme.md 里的链接指向 …` | 删除外链或加 `allowedLinks` |
 | `含违规内容` | 修改文案后递增版本重新发布 |
 
-失败详情：模块仓库 Actions → Build plugin catalog → 展开失败步骤，
+失败详情：插件仓库 Actions → Build plugin catalog → 展开失败步骤，
 找 `catalog build failed:` 之后的原因。不要手改 `index.json` 绕过。
 
 ## 退出收录
